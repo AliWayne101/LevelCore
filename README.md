@@ -1,4 +1,4 @@
-# LevelCore v1.4
+# LevelCore
 
 Scalable tank-level and temperature monitoring firmware for **Arduino Nano v3 (`ATmega328P`)** using a **VL53L0X** Time-of-Flight (ToF) laser rangefinder, an optional **DS18B20** 1-Wire temperature probe, and a **0.96" `128×64` I²C SSD1306 OLED** driven via `U8g2` in page-buffered (`_1_`) mode.
 
@@ -81,15 +81,15 @@ All screens render 4 lines on the `128×64` display:
 
 ## Release Signature Verification (Ed25519)
 
-If a release includes a detached signature file (for example `LevelCore_v1.4.ino.sig`) alongside `LevelCore_v1.4.ino`, verify it against the published public key (`levelcore_ed25519.pub`) using OpenSSL:
+If a release includes a detached signature file (for example `main.ino.sig`) alongside `main.ino`, verify it against the published public key (`levelcore_ed25519.pub`) using OpenSSL:
 
 ```bash
 openssl pkeyutl -verify \
   -pubin \
   -inkey levelcore_ed25519.pub \
   -rawin \
-  -in LevelCore_v1.4.ino \
-  -sigfile LevelCore_v1.4.ino.sig
+  -in main.ino \
+  -sigfile main.ino.sig
 ```
 
 Expected output on an unmodified file: `Signature Verified Successfully`.
