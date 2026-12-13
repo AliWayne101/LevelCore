@@ -1,264 +1,374 @@
 #include <Wire.h>
-#include <LiquidCrystal_I2C.h>
+#include <EEPROM.h>
+#include <U8g2lib.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <VL53L0X.h>
 
-//Example code needs to be changed
-// ============================================================================
-// LEVELCORE TANK & HARDWARE CONFIGURATION (EDIT THESE VALUES FOR YOUR TANK)
-// ============================================================================
-#define ONE_WIRE_BUS 2 // DS18B20 DATA pin (with 4.7k ohm pull-up to 5V)
+//Author: Ali Wains
 
-// Tank physical dimensions in INCHES (top-mounted ToF sensor measuring down)
-const float TANK_LENGTH_IN = 39.8f; // Length in inches
-const float TANK_WIDTH_IN = 30.8f;  // Width in inches (used if geometric area is applied)
-const float TANK_HEIGHT_IN = 23.0f; // Internal usable liquid height in inches
+// --- Pin & Bus Definitions (Arduino Nano v3 / ATmega328P) ---
+// I2C: A4 (SDA), A5 (SCL) -> 0.96" SSD1306 OLED (0x3C) + VL53L0X ToF (0x29)
+#define ONE_WIRE_PIN 2 // D2 -> DS18B20 temperature probe (optional; 4.7k pull-up to 5V)
+#define SERIAL_BAUD 9600
 
-// Direct total capacity in LITERS (used to scale/calibrate exact tank capacity)
-// Example: ~462.02 L for 39.8 x 30.8 x 23.0 in, or enter your exact measured/rated liters
-const float TANK_TOTAL_LITERS = 462.02f;
+// --- EEPROM Configuration Constants ---
+#define EEPROM_ADDR 0
+#define CONFIG_MAGIC 0x4C // 'L'
+#define CONFIG_VERSION 1
+#define TANK_NAME_MAX_LEN 32
+#define CMD_BUF_LEN 96
 
-// Set true to scale volume proportionally to TANK_TOTAL_LITERS (recommended when
-// tank capacity is specified directly in liters); set false for pure geometric
-// (Length * Width * Height) cubic-inch-to-liter conversion.
-const bool USE_DIRECT_TOTAL_LITERS = true;
+struct TankConfig
+{
+    uint8_t magic;
+    uint8_t version;
+    char name[TANK_NAME_MAX_LEN + 1];
+    float floorDistanceMm;
+    float litersPerMm;
+    uint8_t checksum;
+};
 
-// Sensor-to-liquid-surface calibration in MILLIMETERS (VL53L0X/VL53L1X outputs mm)
-// TOF_EMPTY_MM = distance from sensor face to bottom/empty datum (in mm)
-// TOF_FULL_MM  = distance from sensor face to max full liquid level (in mm)
-const float TOF_EMPTY_MM = 584.2f; // ~23.0 inches * 25.4 mm/in
-const float TOF_FULL_MM = 25.4f;   // ~1.0 inch below sensor face
+// Page-buffered 128x64 HW I2C SSD1306 (128 B buffer vs 1024 B in full framebuffer)
+// Change U8G2_R0 to U8G2_R2 if the screen mounts upside down in your enclosure.
+U8G2_SSD1306_128X64_NONAME_1_HW_I2C u8g2(U8G2_R0, /* reset=*/U8X8_PIN_NONE);
 
-// ============================================================================
-// PERIPHERALS & GLOBALS
-// ============================================================================
-LiquidCrystal_I2C lcd(0x27, 16, 2); // Common I2C LCD addresses: 0x27 or 0x3F
-OneWire oneWire(ONE_WIRE_BUS);
+OneWire oneWire(ONE_WIRE_PIN);
 DallasTemperature tempSensor(&oneWire);
 VL53L0X tofSensor;
 
-bool tofOk = false;
-bool tempOk = false;
+TankConfig cfg;
+bool configValid = false;
+bool tofReady = false;
+bool tempReady = false;
+uint16_t scrollTick = 0;
+char cmdBuf[CMD_BUF_LEN];
+uint8_t cmdLen = 0;
 
-uint8_t detectLcdAddress()
+uint8_t calcChecksum(const TankConfig &c)
 {
-    for (uint8_t addr = 0x20; addr <= 0x3F; addr++)
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(&c);
+    uint8_t xorSum = 0;
+    for (size_t i = 0; i < sizeof(TankConfig) - sizeof(c.checksum); i++)
     {
-        Wire.beginTransmission(addr);
-        if (Wire.endTransmission() == 0)
-        {
-            return addr;
-        }
+        xorSum ^= p[i];
     }
-    return 0x27;
+    return xorSum;
 }
 
-void showBootError(const char *line1, const char *line2)
+void drawOled4Lines(const char *line1, const char *line2, const char *line3, const char *line4)
 {
-    Serial.print(F("[BOOT ERROR] "));
-    Serial.print(line1);
-    Serial.print(F(" | "));
-    Serial.println(line2);
+    u8g2.firstPage();
+    do
+    {
+        u8g2.setFont(u8g2_font_7x13B_tr);
+        u8g2.drawStr(0, 13, line1);
 
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print(line1);
-    lcd.setCursor(0, 1);
-    lcd.print(line2);
+        u8g2.setFont(u8g2_font_7x13_tr);
+        u8g2.drawStr(0, 30, line2);
+        u8g2.drawStr(0, 46, line3);
+        u8g2.drawStr(0, 62, line4);
+    } while (u8g2.nextPage());
 }
 
-bool checkToFSensor()
+void showError(const char *line1, const char *line2)
 {
-    tofSensor.setTimeout(500);
-    if (!tofSensor.init())
+    drawOled4Lines("LevelCore ERR", line1, line2, "Check wiring");
+}
+
+void saveConfigToEeprom(TankConfig &c)
+{
+    c.magic = CONFIG_MAGIC;
+    c.version = CONFIG_VERSION;
+    c.checksum = calcChecksum(c);
+    EEPROM.put(EEPROM_ADDR, c);
+}
+
+bool loadConfigFromEeprom(TankConfig &outCfg)
+{
+    TankConfig candidate;
+    EEPROM.get(EEPROM_ADDR, candidate);
+
+    if (candidate.magic != CONFIG_MAGIC || candidate.version != CONFIG_VERSION)
     {
         return false;
     }
-    tofSensor.setMeasurementTimingBudget(33000); // ~33 ms budget for steady readings
-    uint16_t testDist = tofSensor.readRangeSingleMillimeters();
-    if (tofSensor.timeoutOccurred() || testDist == 0 || testDist >= 8190)
+    if (candidate.name[0] == '\0' || candidate.name[TANK_NAME_MAX_LEN] != '\0')
     {
         return false;
     }
+    if (isnan(candidate.floorDistanceMm) || isnan(candidate.litersPerMm) ||
+        candidate.floorDistanceMm <= 0.0f || candidate.litersPerMm <= 0.0f)
+    {
+        return false;
+    }
+    if (calcChecksum(candidate) != candidate.checksum)
+    {
+        return false;
+    }
+
+    outCfg = candidate;
     return true;
 }
 
-bool checkTempSensor()
+void printConfigSummary()
 {
-    tempSensor.begin();
-    tempSensor.setResolution(12);
-    if (tempSensor.getDeviceCount() == 0)
-    {
-        return false;
-    }
-    tempSensor.requestTemperatures();
-    float t = tempSensor.getTempCByIndex(0);
-    if (t == DEVICE_DISCONNECTED_C || t < -55.0f || t > 125.0f)
-    {
-        return false;
-    }
-    return true;
+    Serial.print(F("CFG OK | Name: "));
+    Serial.print(cfg.name);
+    Serial.print(F(" | FloorMm: "));
+    Serial.print(cfg.floorDistanceMm, 2);
+    Serial.print(F(" | L/mm: "));
+    Serial.println(cfg.litersPerMm, 5);
 }
 
-float computeLiquidLiters(float distMm)
+// Expected format: CFG:<name>:<floorDistanceMm>:<litersPerMm>
+bool parseAndApplyConfig(char *line)
 {
-    // Clamp measured distance between full (top) and empty (bottom) bounds
-    float minMm = min(TOF_FULL_MM, TOF_EMPTY_MM);
-    float maxMm = max(TOF_FULL_MM, TOF_EMPTY_MM);
-    float clampedMm = constrain(distMm, minMm, maxMm);
-
-    // Convert ToF distance (mm) to liquid height in inches (0.0 to TANK_HEIGHT_IN)
-    float spanMm = max(1.0f, maxMm - minMm);
-    float fillFraction = (maxMm - clampedMm) / spanMm; // 0.0 = empty, 1.0 = full
-    float liquidHeightIn = fillFraction * TANK_HEIGHT_IN;
-
-    if (USE_DIRECT_TOTAL_LITERS)
+    if (strncmp(line, "CFG:", 4) != 0)
     {
-        return fillFraction * TANK_TOTAL_LITERS;
+        return false;
+    }
+
+    char *payload = line + 4;
+    char *firstColon = strchr(payload, ':');
+    if (!firstColon)
+    {
+        Serial.println(F("ERR: Use CFG:<name>:<floorMm>:<litersPerMm>"));
+        return true;
+    }
+
+    char *secondColon = strchr(firstColon + 1, ':');
+    if (!secondColon)
+    {
+        Serial.println(F("ERR: Missing <litersPerMm>"));
+        return true;
+    }
+
+    *firstColon = '\0';
+    *secondColon = '\0';
+
+    const char *namePart = payload;
+    const char *floorPart = firstColon + 1;
+    const char *ratePart = secondColon + 1;
+
+    size_t nameLen = strlen(namePart);
+    if (nameLen == 0 || nameLen > TANK_NAME_MAX_LEN)
+    {
+        Serial.println(F("ERR: Name must be 1..32 chars"));
+        return true;
+    }
+
+    float floorMm = strtof(floorPart, nullptr);
+    float rateLpm = strtof(ratePart, nullptr);
+    if (isnan(floorMm) || isnan(rateLpm) || floorMm <= 0.0f || rateLpm <= 0.0f)
+    {
+        Serial.println(F("ERR: Invalid numeric values"));
+        return true;
+    }
+
+    TankConfig nextCfg;
+    memset(&nextCfg, 0, sizeof(TankConfig));
+    strncpy(nextCfg.name, namePart, TANK_NAME_MAX_LEN);
+    nextCfg.name[TANK_NAME_MAX_LEN] = '\0';
+    nextCfg.floorDistanceMm = floorMm;
+    nextCfg.litersPerMm = rateLpm;
+
+    saveConfigToEeprom(nextCfg);
+    configValid = loadConfigFromEeprom(cfg);
+
+    if (configValid)
+    {
+        scrollTick = 0;
+        printConfigSummary();
     }
     else
     {
-        // 1 cubic inch = 16.387064 cm^3 = 0.016387064 liters
-        float volumeIn3 = TANK_LENGTH_IN * TANK_WIDTH_IN * liquidHeightIn;
-        return volumeIn3 * 0.016387064f;
+        Serial.println(F("ERR: EEPROM write verify failed"));
     }
+    return true;
+}
+
+void handleSerialConfig()
+{
+    while (Serial.available() > 0)
+    {
+        char ch = static_cast<char>(Serial.read());
+        if (ch == '\r')
+        {
+            continue;
+        }
+        if (ch == '\n')
+        {
+            cmdBuf[cmdLen] = '\0';
+            if (cmdLen > 0)
+            {
+                parseAndApplyConfig(cmdBuf);
+            }
+            cmdLen = 0;
+        }
+        else if (cmdLen < CMD_BUF_LEN - 1)
+        {
+            cmdBuf[cmdLen++] = ch;
+        }
+        else
+        {
+            cmdLen = 0;
+            Serial.println(F("ERR: Command too long"));
+        }
+    }
+}
+
+void formatTankNameLine(char *outBuf, size_t outSize, const char *name, uint16_t tick)
+{
+    // 7x13 font fits ~18 characters per 128px line
+    const uint8_t winWidth = 18;
+    size_t n = strlen(name);
+
+    if (n <= winWidth)
+    {
+        snprintf(outBuf, outSize, "%-18s", name);
+        return;
+    }
+
+    size_t span = n + 3;
+    size_t offset = (tick / 2) % span;
+    for (uint8_t i = 0; i < winWidth; i++)
+    {
+        size_t idx = (offset + i) % span;
+        outBuf[i] = (idx < n) ? name[idx] : ' ';
+    }
+    outBuf[winWidth] = '\0';
 }
 
 void setup()
 {
-    Serial.begin(9600);
+    Serial.begin(SERIAL_BAUD);
     Wire.begin();
 
-    uint8_t lcdAddr = detectLcdAddress();
-    lcd = LiquidCrystal_I2C(lcdAddr, 16, 2);
-    lcd.init();
-    lcd.backlight();
+    // Stage 1: Boot splash on OLED
+    u8g2.begin();
+    drawOled4Lines("LevelCore", "v1.4 Booting...", "Init OLED & I2C", "Wait...");
 
-    // 1. Show minor boot info & product name LevelCore
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print(F("LevelCore v1.0"));
-    lcd.setCursor(0, 1);
-    lcd.print(F("Booting..."));
-
-    Serial.println(F("========================================"));
-    Serial.println(F("Product : LevelCore"));
-    Serial.println(F("MCU     : Arduino Nano v3"));
-    Serial.print(F("Tank    : "));
-    Serial.print(TANK_LENGTH_IN, 1);
-    Serial.print(F("x"));
-    Serial.print(TANK_WIDTH_IN, 1);
-    Serial.print(F("x"));
-    Serial.print(TANK_HEIGHT_IN, 1);
-    Serial.print(F(" in | Cap: "));
-    Serial.print(TANK_TOTAL_LITERS, 2);
-    Serial.println(F(" L"));
-    Serial.println(F("========================================"));
-    delay(1200);
-
-    // 2. Check attached peripherals (ToF + DS18B20)
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print(F("Checking ToF &"));
-    lcd.setCursor(0, 1);
-    lcd.print(F("Temp sensors..."));
-    delay(600);
-
-    tofOk = checkToFSensor();
-    tempOk = checkTempSensor();
-
-    if (!tofOk && !tempOk)
+    // Stage 2: Load tank configuration from EEPROM
+    configValid = loadConfigFromEeprom(cfg);
+    if (!configValid)
     {
-        showBootError("ERR: ToF & Temp", "Check I2C & D2");
-        while (true)
-        {
-            delay(1000);
-        }
+        drawOled4Lines("LevelCore", "NO EEPROM CFG", "Send CFG: via", "Serial 9600");
+        Serial.println(F("WARN: No valid TankConfig. Send CFG:<name>:<floorMm>:<litersPerMm>"));
     }
-    if (!tofOk)
+    else
     {
-        showBootError("ERR: ToF Sensor", "Check A4/A5/PWR");
-        while (true)
-        {
-            delay(1000);
-        }
+        drawOled4Lines("LevelCore", cfg.name, "CFG Loaded OK", "Starting sensors");
+        printConfigSummary();
     }
-    if (!tempOk)
+    delay(800);
+
+    // Stage 3: Sensor Init (VL53L0X required/checked; DS18B20 optional)
+    tofSensor.setTimeout(500);
+    tofReady = tofSensor.init();
+    if (tofReady)
     {
-        showBootError("ERR: Temp Sensor", "Check D2 & 4.7k");
-        while (true)
-        {
-            delay(1000);
-        }
+        tofSensor.startContinuous(100);
     }
 
-    // Both peripherals passed boot check
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print(F("LevelCore Ready"));
-    lcd.setCursor(0, 1);
-    lcd.print(F("ToF:OK  Temp:OK"));
-    Serial.println(F("[BOOT CHECK] ToF: OK | DS18B20: OK"));
-    delay(1200);
+    tempSensor.begin();
+    tempReady = (tempSensor.getDeviceCount() > 0);
+
+    char statusName[19];
+    formatTankNameLine(statusName, sizeof(statusName),
+                       configValid ? cfg.name : "Unconfigured", 0);
+
+    char rfLine[20];
+    snprintf(rfLine, sizeof(rfLine), "RangeFinder: %s", tofReady ? "OK" : "Fail");
+
+    char tempStatusLine[20];
+    snprintf(tempStatusLine, sizeof(tempStatusLine), "Temperate: %s", tempReady ? "OK" : "Fail");
+
+    drawOled4Lines("LevelCore", statusName, rfLine, tempStatusLine);
+
+    Serial.print(F("INIT | "));
+    Serial.print(rfLine);
+    Serial.print(F(" | "));
+    Serial.println(tempStatusLine);
+
+    delay(1000);
 }
 
 void loop()
 {
-    uint16_t rawMm = tofSensor.readRangeSingleMillimeters();
-    bool tofValid = !tofSensor.timeoutOccurred() && rawMm > 0 && rawMm < 8190;
+    handleSerialConfig();
 
-    tempSensor.requestTemperatures();
-    float tempC = tempSensor.getTempCByIndex(0);
-    bool tempValid = (tempC != DEVICE_DISCONNECTED_C && tempC > -55.0f && tempC < 125.0f);
-
-    if (!tofValid || !tempValid)
+    // Stage 4A: Unprovisioned state (waiting for valid CFG: command)
+    if (!configValid)
     {
-        if (!tofValid && !tempValid)
-        {
-            showBootError("ERR: Read ToF/Tmp", "Bus fault");
-        }
-        else if (!tofValid)
-        {
-            showBootError("ERR: ToF Read", "Check ToF wiring");
-        }
-        else
-        {
-            showBootError("ERR: Temp Read", "Check D2 probe");
-        }
-        delay(1000);
+        drawOled4Lines("LevelCore", "UNPROVISIONED", "Vol: --.-- L", "Temp: --.- C");
+        Serial.println(F("LevelCore | UNPROVISIONED | Send CFG:<name>:<floorMm>:<litersPerMm>"));
+        delay(400);
         return;
     }
 
-    float liters = computeLiquidLiters((float)rawMm);
+    // Stage 4B: Sensor acquisition & validation
+    uint16_t rawMm = tofReady ? tofSensor.readRangeContinuousMillimeters() : 0;
+    bool tofValid = tofReady && !tofSensor.timeoutOccurred() && rawMm > 0 && rawMm < 8190;
 
-    // Line 1: Level in Liters (e.g., "Vol: 245.6 L    ")
-    char line1[17];
-    char volBuf[8];
-    dtostrf(liters, 5, 1, volBuf);
-    snprintf(line1, sizeof(line1), "Vol: %s L", volBuf);
+    float tempC = NAN;
+    bool tempValid = false;
+    if (tempReady)
+    {
+        tempSensor.requestTemperatures();
+        tempC = tempSensor.getTempCByIndex(0);
+        tempValid = (tempC != DEVICE_DISCONNECTED_C && tempC > -55.0f && tempC < 125.0f);
+    }
 
-    // Line 2: Temperature in Celsius (e.g., "Temp: 24.5 C    ")
-    char line2[17];
-    char tmpBuf[8];
-    dtostrf(tempC, 4, 1, tmpBuf);
-    snprintf(line2, sizeof(line2), "Temp: %s C", tmpBuf);
+    // Stage 4C: Sensor fault screen (ToF always checked; Temp only checked if present at boot)
+    bool hasFault = !tofValid || (tempReady && !tempValid);
+    if (hasFault)
+    {
+        if (!tofValid && tempReady && !tempValid)
+        {
+            showError("ToF & Temp ERR", "Check I2C & D2");
+        }
+        else if (!tofValid)
+        {
+            showError("ToF Read ERR", "Check A4/A5/PWR");
+        }
+        else
+        {
+            showError("Temp Read ERR", "Check D2 & 4.7k");
+        }
+        delay(500);
+        return;
+    }
 
-    lcd.setCursor(0, 0);
-    lcd.print(line1);
-    lcd.print(F("    "));
+    // Stage 4D: Volume math (unclamped above floorDistanceMm; 0 L at/below floor)
+    float liquidHeightMm = cfg.floorDistanceMm - (float)rawMm;
+    if (liquidHeightMm < 0.0f)
+    {
+        liquidHeightMm = 0.0f;
+    }
+    float liters = liquidHeightMm * cfg.litersPerMm;
 
-    lcd.setCursor(0, 1);
-    lcd.print(line2);
-    lcd.print(F("    "));
+    char nameLine[19];
+    formatTankNameLine(nameLine, sizeof(nameLine), cfg.name, scrollTick++);
 
-    Serial.print(F("Distance: "));
-    Serial.print(rawMm);
-    Serial.print(F(" mm | Liquid: "));
-    Serial.print(liters, 2);
-    Serial.print(F(" L | Temp: "));
-    Serial.print(tempC, 2);
-    Serial.println(F(" C"));
+    char volBuf[10];
+    char volLine[20];
+    dtostrf(liters, 0, 2, volBuf);
+    snprintf(volLine, sizeof(volLine), "Vol: %s L", volBuf);
 
-    delay(500);
+    char tempLine[20];
+    if (tempReady && tempValid)
+    {
+        char tmpBuf[8];
+        dtostrf(tempC, 0, 1, tmpBuf);
+        snprintf(tempLine, sizeof(tempLine), "Temp: %s C", tmpBuf);
+    }
+    else
+    {
+        snprintf(tempLine, sizeof(tempLine), "Temp: --.- C");
+    }
+
+    // Stage 4E: Normal 4-line telemetry display
+    drawOled4Lines("LevelCore", nameLine, volLine, tempLine);
+    delay(400);
 }
