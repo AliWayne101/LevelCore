@@ -1,5 +1,5 @@
 // Compact Parametric CAD for Arduino Nano v3 (23mm x 40mm) + GY-530 (VL53L0X) + Dual 4-Pin JST XH
-// Original GY-530 lid sensor mounting & acrylic pocket preserved, with dual JST-XH and slotted left bosses
+// Original GY-530 lid sensor mounting & acrylic pocket preserved
 // Units: mm
 
 $fn = 48;
@@ -13,6 +13,15 @@ lid_t = 2.0;
 L_in = 53.5;
 W_in = 27.6;
 H_wall = 16.5;
+
+// Outer wall recessed (debossed) branding parameters
+label_title      = "LevelCore";
+label_credit     = "WayneTech";
+label_depth      = wall / 2; // Half of wall thickness (1.1mm for 2.2mm wall)
+label_title_size = 4.6;
+label_sub_size   = 1.6;
+label_font_main  = "Liberation Sans:style=Bold";
+label_font_sub   = "Liberation Sans";
 
 nano_len = 40.0;
 nano_wid = 23.0;
@@ -57,6 +66,26 @@ acrylic_pocket_depth = 0.8;
 retainer_sq_size     = 1.3;
 retainer_drop        = 0.8;
 
+module side_wall_branding() {
+    cx = (L_in + 2*wall) / 2;
+    z_mid = floor_t + H_wall / 2;
+    eps = 0.05; // Clean overlap past outer wall surface to prevent coplanar z-fighting
+
+    // Front outer side wall (-Y face): cut inward toward +Y
+    y_front = -W_in/2 - wall;
+    translate([cx, y_front + label_depth, z_mid + 2.0])
+        rotate([90, 0, 0])
+            linear_extrude(height = label_depth + eps)
+                text(label_title, size = label_title_size, font = label_font_main,
+                     halign = "center", valign = "center");
+
+    translate([cx, y_front + label_depth, z_mid - 3.0])
+        rotate([90, 0, 0])
+            linear_extrude(height = label_depth + eps)
+                text(label_credit, size = label_sub_size, font = label_font_sub,
+                     halign = "center", valign = "center");
+}
+
 module base_enclosure() {
     difference() {
         translate([0, -W_in/2 - wall, 0])
@@ -69,6 +98,8 @@ module base_enclosure() {
             cube([wall + 2, jst_w, jst_h]);
         translate([wall + L_in - 1, -jst_w/2, jst2_z0])
             cube([wall + 2, jst_w, jst_h]);
+
+        side_wall_branding();
     }
     for (p = nano_cols) {
         translate([p[0], p[1], floor_t])
@@ -77,13 +108,6 @@ module base_enclosure() {
                 cylinder(h = standoff_h + 1, r = 0.75);
             }
     }
-    ret_h = standoff_h + nano_pcb_t + 1.8;
-    translate([nano_x0, nano_y0 - 1.8, floor_t]) cube([4.8, 1.8, ret_h]);
-    translate([nano_x0, nano_y1, floor_t]) cube([4.8, 1.8, ret_h]);
-    translate([nano_x1 - 4.8, nano_y0 - 1.8, floor_t]) cube([6.4, 1.8, ret_h]);
-    translate([nano_x1, nano_y0, floor_t]) cube([1.6, 4.2, ret_h]);
-    translate([nano_x1 - 4.8, nano_y1, floor_t]) cube([6.4, 1.8, ret_h]);
-    translate([nano_x1, nano_y1 - 4.2, floor_t]) cube([1.6, 4.2, ret_h]);
 
     cradle_x0 = wall + L_in - 6.2;
     translate([cradle_x0, -7.8, floor_t]) cube([6.2, 15.6, jst1_z0 - floor_t]);
@@ -91,41 +115,65 @@ module base_enclosure() {
     translate([cradle_x0, -7.8, jst1_z0]) cube([6.2, 1.5, (jst2_z0 + jst_h) - jst1_z0]);
     translate([cradle_x0,  6.3, jst1_z0]) cube([6.2, 1.5, (jst2_z0 + jst_h) - jst1_z0]);
 
-    // Slit height = board height (nano_pcb_t = 1.6mm) + 1.0mm extra clearance above standoffs
-    slit_z0 = floor_t + standoff_h;
-    slit_h  = nano_pcb_t + 1.0;
+    // Bosses 0 & 1: from cavity top down to (floor_t + standoff_h + 6.0mm); empty below to floor
+    boss01_z0 = floor_t + standoff_h + 6.0;
+    boss01_h  = (floor_t + H_wall) - boss01_z0;
 
-    // 4 Corner lid-screw bosses: index 0 & 1 get slide-in slit + wall-tie ribs to relative box walls
+    // Half-width toward cavity center (keeps hole centered at corner_bosses[i])
+    boss_in_half = 2.2;
+
+    // Inner cavity wall coordinates
+    x_left_in  = wall;
+    x_right_in = wall + L_in;
+    y_bot_in   = -W_in / 2;
+    y_top_in   =  W_in / 2;
+
+    // Boss 0 (-X, -Y): from (floor_t + standoff_h + 6.0) to cavity top, fused to left & front walls
     difference() {
-        translate([corner_bosses[0][0], corner_bosses[0][1], floor_t])
-            difference() {
-                cylinder(h = H_wall, r = 2.2);
-                cylinder(h = H_wall + 1, r = 1.05);
-            }
-        translate([corner_bosses[0][0] - 2.6, corner_bosses[0][1], slit_z0])
-            cube([5.2, 3.0, slit_h]);
+        translate([x_left_in - 0.2, y_bot_in - 0.2, boss01_z0])
+            cube([
+                (corner_bosses[0][0] + boss_in_half) - (x_left_in - 0.2),
+                (corner_bosses[0][1] + boss_in_half) - (y_bot_in - 0.2),
+                boss01_h
+            ]);
+        translate([corner_bosses[0][0], corner_bosses[0][1], boss01_z0 - 0.5])
+            cylinder(h = boss01_h + 1, r = 1.05);
     }
-    translate([corner_bosses[0][0] - 2.0, -W_in/2 - wall, floor_t])
-        cube([4.0, wall, H_wall]);
 
+    // Boss 1 (-X, +Y): from (floor_t + standoff_h + 6.0) to cavity top, fused to left & back walls
     difference() {
-        translate([corner_bosses[1][0], corner_bosses[1][1], floor_t])
-            difference() {
-                cylinder(h = H_wall, r = 2.2);
-                cylinder(h = H_wall + 1, r = 1.05);
-            }
-        translate([corner_bosses[1][0] - 2.6, corner_bosses[1][1] - 3.0, slit_z0])
-            cube([5.2, 3.0, slit_h]);
+        translate([x_left_in - 0.2, corner_bosses[1][1] - boss_in_half, boss01_z0])
+            cube([
+                (corner_bosses[1][0] + boss_in_half) - (x_left_in - 0.2),
+                (y_top_in + 0.2) - (corner_bosses[1][1] - boss_in_half),
+                boss01_h
+            ]);
+        translate([corner_bosses[1][0], corner_bosses[1][1], boss01_z0 - 0.5])
+            cylinder(h = boss01_h + 1, r = 1.05);
     }
-    translate([corner_bosses[1][0] - 2.0, W_in/2, floor_t])
-        cube([4.0, wall, H_wall]);
 
-    for (i = [2, 3]) {
-        translate([corner_bosses[i][0], corner_bosses[i][1], floor_t])
-            difference() {
-                cylinder(h = H_wall, r = 2.2);
-                cylinder(h = H_wall + 1, r = 1.05);
-            }
+    // Boss 2 (+X, -Y): fused flush into right wall (x_right_in) and front wall (y_bot_in)
+    difference() {
+        translate([corner_bosses[2][0] - boss_in_half, y_bot_in - 0.2, floor_t])
+            cube([
+                (x_right_in + 0.2) - (corner_bosses[2][0] - boss_in_half),
+                (corner_bosses[2][1] + boss_in_half) - (y_bot_in - 0.2),
+                H_wall
+            ]);
+        translate([corner_bosses[2][0], corner_bosses[2][1], floor_t - 0.5])
+            cylinder(h = H_wall + 1, r = 1.05);
+    }
+
+    // Boss 3 (+X, +Y): fused flush into right wall (x_right_in) and back wall (y_top_in)
+    difference() {
+        translate([corner_bosses[3][0] - boss_in_half, corner_bosses[3][1] - boss_in_half, floor_t])
+            cube([
+                (x_right_in + 0.2) - (corner_bosses[3][0] - boss_in_half),
+                (y_top_in + 0.2) - (corner_bosses[3][1] - boss_in_half),
+                H_wall
+            ]);
+        translate([corner_bosses[3][0], corner_bosses[3][1], floor_t - 0.5])
+            cylinder(h = H_wall + 1, r = 1.05);
     }
 }
 
@@ -155,9 +203,12 @@ module lid_enclosure() {
                 }
             }
 
-            for (p = nano_cols) {
-                translate([p[0], p[1], floor_t + standoff_h + nano_pcb_t + 0.15])
-                    cylinder(h = z0 - (floor_t + standoff_h + nano_pcb_t + 0.15), r = 1.9);
+            post_h = floor_t + standoff_h + nano_pcb_t + 0.15;
+            // Keep only back 2 hold-down legs (indices 2 & 3); front 2 legs (0 & 1) removed
+            for (i = [2, 3]) {
+                p = nano_cols[i];
+                translate([p[0], p[1], post_h])
+                    cylinder(h = z0 - post_h, r = 1.9);
             }
         }
 
